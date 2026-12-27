@@ -19,6 +19,8 @@ Where it looks (edit with env HOTMEM_ROOTS, separated by ':' on mac/linux, ';' o
   ~/.claude/projects   (Claude Code, also Claude Desktop Code tab)
   ~/.codex/sessions    (Codex CLI / app)
   ~/.gemini/tmp        (Gemini CLI chats)
+  ~/.gemini/antigravity/brain, ~/.gemini/antigravity-cli/brain  (Antigravity)
+  ~/.cursor/projects   (Cursor agent transcripts)
   + any folder you add, e.g. a Syncthing folder where other machines drop their sessions.
 
 Why no distillation is required: the window is short (14 days), so raw sessions are still searchable
@@ -66,6 +68,9 @@ DEFAULT_ROOTS = [
     ('claude', HOME / '.claude' / 'projects'),
     ('codex', HOME / '.codex' / 'sessions'),
     ('gemini', HOME / '.gemini' / 'tmp'),
+    ('antigravity', HOME / '.gemini' / 'antigravity' / 'brain'),
+    ('antigravity', HOME / '.gemini' / 'antigravity-cli' / 'brain'),
+    ('cursor', HOME / '.cursor' / 'projects'),
 ]
 NOTE_FILES = ('.md',)                            # read from HOTMEM_NOTES folders
 RAW_FILES = ('.md', '.txt', '.srt', '.vtt')      # read from HOTMEM_RAW folders
@@ -75,7 +80,7 @@ DATE = re.compile(r'(?<!\d)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)
 MAX_FILE = 20 * 1024 * 1024                      # a bigger note or export is reported as unreadable, not cut silently
 MAX_TEXT = 4000        # one index row holds at most this many characters
 MAX_CHUNKS = 10        # a message longer than MAX_TEXT * MAX_CHUNKS is cut there (see README, Honest limits)
-INDEX_VERSION = '4'      # bump when parsing or masking changes what is stored, so existing indexes are rebuilt
+INDEX_VERSION = '5'      # bump when parsing or masking changes what is stored, so existing indexes are rebuilt
 BATCH_FILES, BATCH_SECONDS = 200, 5.0   # ingest commits this often, so a killed run loses at most one batch
 LOCK_TIMEOUT = 1800      # a lock with no heartbeat for this long belongs to a dead run
 AUTO_WEIGHT = 0.3        # automated runs repeat the same words every day; rank them below human sessions
@@ -307,14 +312,18 @@ def _text_of(content):
 
 
 def _msg(o):
-    """Return (role, text, ts, session) or None. Knows Claude Code, Codex, Gemini, generic chat JSON."""
+    """Return (role, text, ts, session) or None. Knows Claude Code, Codex, Gemini, Antigravity, Cursor, generic chat JSON."""
     if not isinstance(o, dict):
         return None
-    ts = o.get('timestamp') or o.get('ts') or ''
+    ts = o.get('timestamp') or o.get('ts') or o.get('created_at') or ''
     sid = o.get('sessionId') or o.get('session_id') or ''
     if o.get('type') in ('user', 'assistant') and isinstance(o.get('message'), dict):      # Claude Code
         m = o['message']
         return m.get('role') or o['type'], _text_of(m.get('content')), ts, sid
+    if o.get('role') in ('user', 'assistant') and isinstance(o.get('message'), dict):      # Cursor
+        return o['role'], _text_of(o['message'].get('content')), ts, sid
+    if o.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE'):                               # Antigravity
+        return ('user' if o['type'] == 'USER_INPUT' else 'assistant'), _text_of(o.get('content')), ts, sid
     if o.get('type') == 'response_item' and isinstance(o.get('payload'), dict):            # Codex rollout
         p = o['payload']
         if p.get('type') == 'message':
@@ -390,12 +399,23 @@ def _origin(o):
     return str(o.get('turnOrigin') or kind or '')
 
 
+def _antigravity_session(path):
+    """Every Antigravity file is named transcript.jsonl; the folder under brain/ is the session id."""
+    if path.name.lower() == 'transcript.jsonl':
+        if path.parent.name == 'logs' and path.parent.parent.name == '.system_generated':
+            return path.parent.parent.parent.name
+        for p in path.parents:
+            if p.parent.name == 'brain':
+                return p.name
+    return ''
+
+
 def parse_file(path):
     """Read one session file -> {'session', 'title', 'auto', 'rows': [(role, text, ts), ...]}.
 
     auto is True for runs no person took part in: headless calls, scheduled tasks, orchestrator prompts. One reply
     from a person on top of the opening prompt makes it a human session again."""
-    out, title, session = [], '', ''
+    out, title, session = [], '', _antigravity_session(path)
     first, headless, scheduled, recorded = '', False, False, False
     user_turns = human_turns = 0
     seed_human = False
@@ -579,7 +599,12 @@ def _walk(root, cutoff, errors, source=''):
 
 def _wanted(source, path):
     """Is this a file that ingest reads? In extra folders a .json file counts only when its path says it is a chat."""
-    low = path.lower()
+    low = str(path).lower()
+    p = Path(path)
+    # Antigravity keeps transcript_full.jsonl next to transcript.jsonl; reading both indexes the session twice.
+    if source == 'antigravity' or (p.parent.name == 'logs' and p.parent.parent.name == '.system_generated'):
+        if p.name.lower() != 'transcript.jsonl':
+            return False
     if source in TIMELESS:
         return low.endswith(NOTE_FILES if source == 'note' else RAW_FILES)
     return low.endswith('.jsonl') or (low.endswith('.json') and (source != 'extra' or 'chat' in low))

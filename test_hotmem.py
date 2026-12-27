@@ -2,9 +2,11 @@
 import importlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -195,6 +197,103 @@ class TestFreshInstall(HotmemCase):
         self.assertTrue(db.exists())
         self.assertFalse(Path(str(db) + '.lock').exists())
         self.assertIn('s1.jsonl', self.run_cli('search', 'zanzibar'))
+
+
+class TestAntigravity(HotmemCase):
+    def transcript(self, uuid, cli=False):
+        root = Path('.gemini') / ('antigravity-cli' if cli else 'antigravity') / 'brain'
+        return self.tmp / 'home' / root / uuid / '.system_generated' / 'logs'
+
+    def rows(self):
+        con = sqlite3.connect(self.env['HOTMEM_DB'])
+        try:
+            return con.execute('SELECT role, ts, session FROM rows ORDER BY rid').fetchall()
+        finally:
+            con.close()
+
+    def test_transcript_messages_timestamps_and_masking(self):
+        uuid = '11111111-2222-3333-4444-555555555555'
+        logs = self.transcript(uuid)
+        logs.mkdir(parents=True)
+        secret = 'sk-' + 'A' * 40
+        old = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 20 * 86400))
+        lines = [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'done',
+             'created_at': old, 'content': 'quokka antigravity plan ' + secret},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'done',
+             'created_at': '2026-12-02T23:01:10Z', 'content': 'antigravity planner chose mangos'},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'done',
+             'created_at': '2026-12-02T23:01:20Z'},                    # tool-only step: no content
+            {'step_index': 3, 'source': 'TOOL', 'type': 'TOOL_RESULT', 'status': 'done',
+             'created_at': '2026-12-02T23:01:30Z', 'content': 'zanzibar tool output'},
+        ]
+        (logs / 'transcript.jsonl').write_text('\n'.join(map(json.dumps, lines)) + '\n', encoding='utf-8')
+        full = dict(lines[0], content='wombat duplicate of the whole transcript')
+        (logs / 'transcript_full.jsonl').write_text(json.dumps(full) + '\n', encoding='utf-8')
+        self.run_cli('ingest')
+
+        out = self.run_cli('search', 'antigravity')
+        self.assertIn('[antigravity · ' + old[:16], out)
+        self.assertIn('mangos', self.run_cli('search', 'mangos'))
+        self.assertNotIn('AAAAAAAAAAAA', out)
+        self.assertNotIn(secret.encode(), Path(self.env['HOTMEM_DB']).read_bytes())
+        self.assertNotIn('transcript_full.jsonl', out)
+        self.assertNotIn('wombat', out)
+        self.assertNotIn('zanzibar', out)
+        self.assertEqual(self.rows(), [('user', old, uuid),
+                                       ('assistant', '2026-12-02T23:01:10Z', uuid)])
+        # the age comes from created_at, not from the fresh file's mtime
+        out = self.run_cli('search', '--recent', '3', 'quokka')
+        self.assertIn('older sessions:', out)
+        self.assertIn('last message', out)
+        self.assertNotIn('file date', out)
+
+    def test_antigravity_cli_brain_root_is_indexed(self):
+        uuid = '22222222-3333-4444-5555-666666666666'
+        logs = self.transcript(uuid, cli=True)
+        logs.mkdir(parents=True)
+        created = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3600))
+        line = {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'done',
+                'created_at': created, 'content': 'quokka cli brain note'}
+        (logs / 'transcript.jsonl').write_text(json.dumps(line) + '\n', encoding='utf-8')
+        self.run_cli('ingest')
+        out = self.run_cli('search', 'quokka cli')
+        self.assertIn('[antigravity · ' + created[:16], out)
+        self.assertIn('transcript.jsonl', out)
+        self.assertEqual(self.rows(), [('user', created, uuid)])
+
+
+class TestCursor(HotmemCase):
+    def test_agent_transcript_messages_and_file_age(self):
+        uuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        folder = self.tmp / 'home' / '.cursor' / 'projects' / 'demo' / 'agent-transcripts' / uuid
+        folder.mkdir(parents=True)
+        path = folder / (uuid + '.jsonl')
+        lines = [
+            {'role': 'user', 'message': {'content': [{'type': 'text', 'text': 'quokka cursor question'}]}},
+            {'role': 'assistant', 'message': {'content': [
+                {'type': 'text', 'text': 'cursor answer about pineapples'},
+                {'type': 'tool_use', 'name': 'read_file', 'input': {'path': 'zanzibar'}}]}},
+            {'message': {'content': [{'type': 'text', 'text': 'wombat without a role'}]}},
+        ]
+        path.write_text('\n'.join(map(json.dumps, lines)) + '\n', encoding='utf-8')
+        three_days = time.time() - 3 * 86400
+        os.utime(str(path), (three_days, three_days))
+        self.run_cli('ingest')
+
+        out = self.run_cli('search', '--recent', '4', 'quokka cursor')
+        self.assertIn('[cursor ·', out)
+        self.assertIn(uuid + '.jsonl', out)
+        self.assertIn('file date 3 days ago', out)
+        self.assertIn('pineapples', self.run_cli('search', 'pineapples'))
+        self.run_cli('search', 'zanzibar', rc=1)
+        self.run_cli('search', 'wombat', rc=1)
+        con = sqlite3.connect(self.env['HOTMEM_DB'])
+        try:
+            rows = con.execute('SELECT role, ts, session FROM rows ORDER BY rid').fetchall()
+        finally:
+            con.close()
+        self.assertEqual(rows, [('user', '', uuid), ('assistant', '', uuid)])
 
 
 if __name__ == '__main__':
