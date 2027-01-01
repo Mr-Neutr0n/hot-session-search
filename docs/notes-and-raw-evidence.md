@@ -65,7 +65,7 @@ exit 4
 - JSON exports are not parsed. While they are in a raw folder, an empty answer returns 4. Convert them to text and move the JSON out, or put JSONL chats into `HOTMEM_ROOTS`.
 - A file in an old code page with less than one bad character in a hundred is accepted, and those characters are lost.
 - `*` does not match folders whose name starts with a dot. A folder deleted from under a pattern looks like one that never existed, so its notes leave the index.
-- PDF, HTML and Word files are skipped without a message.
+- Unsupported raw files (such as PDF, HTML and Word) are skipped without being opened. Normal `ingest` reports counts by extension (case-insensitive), including filenames without an extension. Hidden files and folders remain excluded. JSON exports also keep the existing coverage warning.
 - `ingest` names the first five unreadable files or folders and counts the rest.
 - `coverage` prints one row per folder, so `projects/*/memory` can add many rows.
 - A raw text may be wrong, outdated or a machine transcript. The label says where it comes from, not that it is true.

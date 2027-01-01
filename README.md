@@ -1,6 +1,6 @@
 # hot-session-search
 
-Find anything you discussed with **any** coding agent in the last 14 days: Claude Code, Codex, Gemini CLI, or anything that writes JSONL. One Python file, stdlib only, SQLite full-text search. No LLM, no server, no API key.
+Find anything you discussed with **any** coding agent in the last 14 days: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, or anything that writes JSONL. One Python file, stdlib only, SQLite full-text search. No LLM, no server, no API key.
 
 ```
 $ python3 hotmem.py search "invoice export timeout"
@@ -13,7 +13,7 @@ Measured on our own machines. Version 1.0: 6,614 session files (4,457 Claude Cod
 
 ## Idea in one minute
 
-1. **One place.** Every agent already saves full transcripts on disk (`~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp`). Nothing to export. If you have several machines, sync those folders into one folder (Syncthing works well) and add it to `HOTMEM_ROOTS`.
+1. **One place.** Every agent already saves full transcripts on disk (`~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/tmp`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`, `~/.cursor/projects`). Nothing to export. If you have several machines, sync those folders into one folder (Syncthing works well) and add it to `HOTMEM_ROOTS`.
 2. **A hot window.** Only the last 14 days are indexed. That keeps the index small and fast, and it means you do not need perfect cleanup.
 3. **Distillation is optional.** Distillation turns a long noisy session into a few clean sentences, so with thousands of sessions you get the one right answer instead of hundreds of near-misses. It is better, but it takes time and you will forget to run it. Inside a 14-day window you do not need it: the trash bin has not gone to the city dump yet, so you can still dig out the gold watch by hand. Distill later for long-term memory; search raw for the hot window.
 
@@ -131,7 +131,7 @@ python3 hotmem.py ingest && python3 hotmem.py coverage
 ## What is not verified yet
 
 - Windows and Linux: run on macOS only (Python 3.9 and 3.11).
-- Session formats of grok, mistral-vibe, kimi, muse and zcode were not tried with the parser. `hotmem.py coverage` shows `NO TEXT` when a format is not understood.
+- Session formats of grok, kimi, muse and zcode were not tried with the parser. Mistral Vibe's legacy `messages.jsonl` layout is covered by an invented fixture using `HOTMEM_ROOTS`; other Vibe formats have not been verified. `hotmem.py coverage` shows `NO TEXT` when a format is not understood.
 - Secret masking is best effort: a password written in plain prose is not recognised.
 - `--recent`, `HOTMEM_NOTES` and `HOTMEM_RAW` were tested on invented files only. The two-thirds rule that decides when a recent session is enough was not measured on real questions, and no person outside the project has reviewed this code yet.
 - Four other model families read version 1.1.0. One (OpenAI) objected; its findings are fixed; it has read all of the fixes except the last one, for a chat file whose `messages` is not a list.

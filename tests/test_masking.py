@@ -2,6 +2,8 @@
 import json
 import sqlite3
 import unittest
+from contextlib import closing
+from unittest.mock import patch
 
 import hotmem
 from helpers import HotmemTest
@@ -9,7 +11,13 @@ from helpers import HotmemTest
 BODY = 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'
 SECRETS = {
     'model key': 'sk-' + BODY,
-    'code host token': 'gho_' + BODY,
+    **{f'GitHub {prefix} token': prefix + '_' + BODY for prefix in ('ghp', 'gho', 'ghs', 'ghu', 'ghr')},
+    'model hub token': 'hf_' + BODY,
+    'payment secret': 'sk_live_' + BODY,
+    'payment restricted key': 'rk_live_' + BODY,
+    'temporary cloud key id': 'ASIA' + 'Q1W2E3R4T5Y6U7I8',
+    'chat platform token': 'xoxa-' + BODY,
+    'generic private key': '-----BEGIN PRIVATE KEY-----\n' + BODY + '\n-----END PRIVATE KEY-----',
     'cloud key id': 'AKIA' + 'Q1W2E3R4T5Y6U7I8',
     'chat bot token': '123456789' + ':AA' + BODY,
     'jwt': 'eyJhbGciOiJIUzI1' + '.eyJzdWIiOiIxMjM0' + '.' + BODY,
@@ -22,6 +30,9 @@ NAMED = {
     'export access_token=%s': 'deadbeefdeadbeef',
     'deploy --token %s --dry-run': 'deadbeefdeadbeef',
     'Authorization: Bearer %s': 'abc123def456ghi789',
+    'Bearer %s': 'abc123def456ghi789',
+    'bAsIc %s': 'abc123def456ghi789',
+    '--password %s': 'hunter2horse',
     'postgres://app:%s@db.example.com/shop': 'hunter2horse',
     'https://files.example.com/x?signature=%s&n=1': 'deadbeefdeadbeef',
     'redis://:%s@cache.example.com:6379': 'hunter2horse',
@@ -46,6 +57,7 @@ KEPT = [
     'see src/components/checkout/PaymentMethodSelectorContainer.test.tsx',
     'password = get_password(user)',
     'the token bucket limits requests',
+    'import hf_hub_download',
     'token: `4000`, token: "4000", (token: 4000).',
     'sorted(rows, key=lambda r: r.id) and cache_key=user_profile',
 ]
@@ -64,6 +76,15 @@ class MaskingTest(HotmemTest):
         for template, value in NAMED.items():
             with self.subTest(template):
                 self.assertEqual(hotmem.mask_secrets(template % value), template % '[secret]')
+
+    def test_bearer_and_basic_are_masked_after_rule_reordering(self):
+        # Adding a named separator rule ahead of Bearer/Basic must not skip those secrets.
+        rules = hotmem.NAMED_SECRETS[1:] + hotmem.NAMED_SECRETS[:1]
+        with patch.object(hotmem, 'NAMED_SECRETS', rules):
+            for prefix in ('Bearer', 'bAsIc'):
+                with self.subTest(prefix=prefix):
+                    text = prefix + ' ' + 'abc123' + 'def456ghi789'
+                    self.assertEqual(hotmem.mask_secrets(text), prefix + ' [secret]')
 
     def test_ordinary_text_is_kept(self):
         for text in KEPT:
@@ -87,6 +108,24 @@ class MaskingTest(HotmemTest):
         con = sqlite3.connect(str(self.db))          # free pages could still hold old text on some SQLite builds
         self.assertEqual(con.execute('PRAGMA freelist_count').fetchone()[0], 0)
         con.close()
+
+    def test_all_known_formats_are_absent_after_reindexing(self):
+        text = 'quokka synthetic keys\n' + '\n'.join(SECRETS.values())
+        self.session('s', ('user', text))
+        self.run_cli('ingest')
+        for name, secret in SECRETS.items():
+            with self.subTest(name=name):
+                self.assertNotIn(secret.encode(), self.db.read_bytes())
+        with closing(sqlite3.connect(str(self.db))) as con, con:
+            con.execute('UPDATE fts SET text = ?', (text,))
+            con.execute("UPDATE meta SET value='2' WHERE key='index_version'")
+        self.run_cli('ingest')
+        for name, secret in SECRETS.items():
+            with self.subTest(name=name):
+                self.assertNotIn(secret.encode(), self.db.read_bytes())
+        with closing(sqlite3.connect(str(self.db))) as con, con:
+            self.assertEqual(con.execute('PRAGMA freelist_count').fetchone()[0], 0)
+            self.assertIn('[secret]', con.execute('SELECT text FROM fts').fetchone()[0])
 
     def test_compaction_is_repeated_when_it_was_interrupted(self):
         self.session('s', ('user', 'quokka notes'))

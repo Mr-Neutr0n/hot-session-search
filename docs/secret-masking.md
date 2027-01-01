@@ -30,8 +30,8 @@ The first `ingest` after an upgrade from 1.0 reads every file again and then com
 
 ## Limits
 
-- This is a filter, not a guarantee. It misses a password in plain prose ("the password is swordfish"), short codes, and keys without a name or a known prefix that are shorter than 40 characters.
-- Without quotes only the first word of a passphrase is masked. A numeric value of up to 9 digits is masked after `password:` and similar names, but not after `token`, `key` or a command line flag, where it looks like a counter. A value that looks like a function call, such as `abc(123`, is kept.
+- This is a filter, not a guarantee. It misses a password in plain prose ("the password is swordfish"), short codes, without an explicit authentication label, and keys without a name or a known prefix that are shorter than 40 characters.
+- Without quotes only the first word of a passphrase is masked. A numeric value of up to 9 digits is masked after `password:` and similar names. Four-to-nine-digit codes are also masked after explicit authentication fields (such as `otp`, `verification_code`, `accessToken` and `api_key`) and credential flags such as `--token` and `--otp`. Bare `token` and `key` assignments still leave short numbers alone because they may be counters or IDs. A value that looks like a function call, such as `abc(123`, is kept.
 - It also hides some harmless text, such as SHA-256 sums, `password: required` and `token = tokens[0]`.
 - It does not hide names, addresses or other personal data.
 - The original transcripts are not touched. A leaked key is still in them: rotate it.

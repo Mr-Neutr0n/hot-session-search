@@ -40,6 +40,14 @@ class HotmemCase(unittest.TestCase):
         return p.stdout
 
 
+class TestSearchUsage(HotmemCase):
+    def test_query_validation_precedes_index_lookup(self):
+        for args in [("--all",), ("--recent=7", "--deep"), ("... ",)]:
+            with self.subTest(args=args):
+                self.assertIn("no searchable words", self.run_cli("search", *args, rc=2))
+        self.assertIn("no index", self.run_cli("search", "invoice", rc=3))
+
+
 class TestLongMessages(HotmemCase):
     def test_word_after_the_first_4000_chars_is_found(self):
         # the reproduction from issue #3: 4845 chars, the unique word only at the tail
@@ -277,6 +285,10 @@ class TestCursor(HotmemCase):
             {'message': {'content': [{'type': 'text', 'text': 'wombat without a role'}]}},
         ]
         path.write_text('\n'.join(map(json.dumps, lines)) + '\n', encoding='utf-8')
+        # settings next to the transcripts are .json and must not be indexed
+        mcps = self.tmp / 'home' / '.cursor' / 'projects' / 'demo' / 'mcps'
+        mcps.mkdir()
+        (mcps / 'chat.json').write_text(json.dumps({'role': 'user', 'content': 'xylophone settings'}), encoding='utf-8')
         three_days = time.time() - 3 * 86400
         os.utime(str(path), (three_days, three_days))
         self.run_cli('ingest')
@@ -288,6 +300,7 @@ class TestCursor(HotmemCase):
         self.assertIn('pineapples', self.run_cli('search', 'pineapples'))
         self.run_cli('search', 'zanzibar', rc=1)
         self.run_cli('search', 'wombat', rc=1)
+        self.run_cli('search', 'xylophone', rc=1)
         con = sqlite3.connect(self.env['HOTMEM_DB'])
         try:
             rows = con.execute('SELECT role, ts, session FROM rows ORDER BY rid').fetchall()

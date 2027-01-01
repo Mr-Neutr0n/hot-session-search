@@ -35,7 +35,7 @@ older sessions:
 - **When a recent session is enough.** One of its messages must hold two thirds of the query words, rounded up. A weaker match is still printed, but the older part opens too.
 - **Automated runs do not count as an answer**, because a nightly job would match every time. `--all` counts them. [Notes](notes-and-raw-evidence.md) are printed in the first part and do not count either.
 - **Each part has its own limit** of 8 results, so many old matches cannot push out a recent one.
-- **A closed part is announced.** A line at the end counts the matching older sessions and raw files that were not printed. Matches beyond the 8 of a printed part are not counted, as in a plain search.
+- **A closed part is announced.** A line at the end counts the matching older sessions and raw files that were not printed. Each printed part also reports the number of matching results omitted beyond its 8-result limit. Plain search output is unchanged.
 
 Exit codes are those of a plain search: 0 when anything was found, 1, 3 and 4 as in [the table](freshness-and-exit-codes.md).
 

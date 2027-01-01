@@ -79,6 +79,21 @@ class RecentFirstTest(HotmemTest):
         self.run_cli('ingest')
         self.assertIn('new.jsonl', self.run_cli('search', '--recent', '3', '--deep', 'quokka'))
 
+    def test_printed_recent_group_reports_omitted_matches(self):
+        """Guards against silently truncating a group or changing plain output."""
+        for i in range(12):
+            self.session('recent%d' % i, ('user', 'quokka invoice %d' % i))
+        for i in range(10):
+            self.session('older%d' % i, ('user', 'quokka invoice %d' % i), age_hours=5 * DAY)
+        self.run_cli('ingest')
+        out = self.run_cli('search', '--recent', '3', 'quokka invoice')
+        self.assertEqual(sum(line.startswith('- [') for line in out.splitlines()), 8)
+        self.assertIn('4 more matching sessions', out)
+        deep = self.run_cli('search', '--recent', '3', '--deep', 'quokka invoice')
+        self.assertLess(deep.index('4 more matching sessions'), deep.index('older sessions:'))
+        self.assertIn('2 more matching sessions', deep)
+        self.assertNotIn('more matching sessions', self.run_cli('search', 'quokka invoice'))
+
     def test_exit_codes_and_the_plain_search_stay(self):
         self.make()
         plain = self.run_cli('search', 'quokka invoice')

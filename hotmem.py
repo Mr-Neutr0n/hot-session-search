@@ -80,7 +80,7 @@ DATE = re.compile(r'(?<!\d)\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)
 MAX_FILE = 20 * 1024 * 1024                      # a bigger note or export is reported as unreadable, not cut silently
 MAX_TEXT = 4000        # one index row holds at most this many characters
 MAX_CHUNKS = 10        # a message longer than MAX_TEXT * MAX_CHUNKS is cut there (see README, Honest limits)
-INDEX_VERSION = '5'      # bump when parsing or masking changes what is stored, so existing indexes are rebuilt
+INDEX_VERSION = '7'      # bump when parsing or masking changes what is stored, so existing indexes are rebuilt
 BATCH_FILES, BATCH_SECONDS = 200, 5.0   # ingest commits this often, so a killed run loses at most one batch
 LOCK_TIMEOUT = 1800      # a lock with no heartbeat for this long belongs to a dead run
 AUTO_WEIGHT = 0.3        # automated runs repeat the same words every day; rank them below human sessions
@@ -127,6 +127,13 @@ _WORD = r'(?!(?:true|false|none|null)[)\]}.:`*\\]*(?:[\s&"\'<>,;]|$))' + _CALL  
 _PLAIN = r'(?!\d{1,9}[)\]}.:`*\\]*(?:[\s&"\'<>,;]|$))' + _WORD                                   # nor a counter: 4000
 # Named secrets are masked by their NAME, whatever the value looks like. Each regex keeps group 1.
 NAMED_SECRETS = [                                      # (one of these words must be present, regex)
+    (('otp', 'one-time', 'one_time', 'one time', 'verification', '2fa', 'mfa', 'token', 'api'), re.compile(
+        # An explicit authentication/one-time code has stronger context than bare "token: 4000".
+        r'(?i)((?:\b(?:totp|otp|(?:one[-_ ]time|verification|2fa|mfa)[-_ ]?(?:code|password|token)'
+        r'|(?:access|auth|bearer)[-_]?token|api[-_]?key)\b' + _SEP
+        + r'|--(?:totp|otp|verification-code|one-time-code|2fa-code|mfa-code|(?:access|auth|bearer)-?token|token|api-?key)'
+        r'(?:[ \t]+|=)["\x27\x60]*))'
+        r'[0-9]{4,9}(?=[)"\x27\x60\]}.:\s&,;<>]|$)')),
     (('bearer', 'basic'), re.compile(
         r'(?i)(\b(?:Bearer|Basic)\s+)(?=[^\s]*\d)[A-Za-z0-9._~+/-]{12,}=*')),
     (('://',), re.compile(                             # scheme://user:password@host, the user may be empty
@@ -176,13 +183,17 @@ def mask_secrets(text):
     ends = [m.end() for m in KEY_END.finditer(text)] if 'PRIVATE KEY' in text else []
     if ends:                                             # look no further than the last END: a file full of BEGIN lines
         text = KEY_BLOCK.sub('[secret]', text[:ends[-1]]) + text[ends[-1]:]         # would take hours otherwise
-    if any(h in text for h in SECRET_HINTS):
+    if any(map(text.__contains__, SECRET_HINTS)):
         text = SECRET_RE.sub('[secret]', text)
     low = text.lower()
-    for hints, rx in NAMED_SECRETS:
-        if any(h in low for h in hints):
+    # Only Bearer/Basic can match without a colon, equals sign or double hyphen.
+    rules = NAMED_SECRETS
+    if ':' not in text and '=' not in text and '--' not in text:
+        rules = (rule for rule in NAMED_SECRETS if 'bearer' in rule[0] and 'basic' in rule[0])
+    for hints, rx in rules:
+        if any(map(low.__contains__, hints)):
             text = rx.sub(lambda m: m.group(1) + '[secret]', text)
-    return LONG_RUN.sub(_mask_long, text)
+    return LONG_RUN.sub(_mask_long, text) if len(text) >= 40 else text
 
 
 def _folders(env):
@@ -287,7 +298,7 @@ def connect():
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     ''')
     have = {row[1] for row in con.execute('PRAGMA table_info(files)')}
-    for col, decl in (('ver', "TEXT DEFAULT ''"), ('auto', 'INT DEFAULT 0')):      # index made by 1.0
+    for col, decl in (('ver', "TEXT DEFAULT ''"), ('auto', 'INT DEFAULT 0'), ('unread_lines', 'INT DEFAULT 0')):      # index made by 1.0
         if col not in have:
             con.execute('ALTER TABLE files ADD COLUMN %s %s' % (col, decl))
     return con
@@ -338,7 +349,7 @@ def _msg(o):
     return None
 
 
-def _iter_objects(path):
+def _iter_objects(path, skipped):
     if path.suffix.lower() == '.jsonl':                     # utf-8-sig: a byte order mark must not hide the first message
         with path.open('r', encoding='utf-8-sig', errors='replace') as f:
             for line in f:
@@ -347,7 +358,10 @@ def _iter_objects(path):
                     try:
                         yield json.loads(line)
                     except (ValueError, RecursionError):    # broken or absurdly nested line: skip only this line
+                        skipped[0] += 1
                         continue
+                elif line:
+                    skipped[0] += 1
     else:                                                   # .json: a chat file with a list of messages
         try:
             data = json.loads(path.read_text(encoding='utf-8-sig', errors='replace'))
@@ -419,15 +433,23 @@ def parse_file(path):
     first, headless, scheduled, recorded = '', False, False, False
     user_turns = human_turns = 0
     seed_human = False
-    for o in _iter_objects(path):
+    skipped = [0]
+    for o in _iter_objects(path, skipped):
         if isinstance(o, dict) and o.get('type') == 'session_meta':                          # Codex header
             meta = o['payload'] if isinstance(o.get('payload'), dict) else {}
             session = session or _plain(meta.get('id', ''))           # a forked session repeats its parent's header: first wins
             headless = headless or meta.get('originator') == 'codex_exec'
-        m = _msg(o)
+        try:
+            m = _msg(o)
+        except (TypeError, ValueError, RecursionError):
+            skipped[0] += 1
+            continue
         if not m:
             continue
         role, text, ts, sid = m[0], unicodedata.normalize('NFC', _plain(m[1])), _plain(m[2]), _plain(m[3])
+        if not isinstance(role, str):
+            skipped[0] += 1
+            continue
         session = session or sid
         if role in SKIP_ROLES or not text or o.get('isMeta'):
             continue
@@ -452,6 +474,8 @@ def parse_file(path):
             title = text.splitlines()[0][:120]
         for chunk in _chunks(text):
             out.append((role, chunk, ts))
+    if skipped[0] and not out:
+        raise ValueError('no readable messages in damaged session')
     if not recorded and not headless:                         # older logs do not say who typed: count every user turn
         human_turns, seed_human = user_turns, True
     auto = headless or scheduled or bool(AUTO_PROMPT.match(first))
@@ -459,7 +483,7 @@ def parse_file(path):
         auto = False
     if not title and first:                                   # e.g. <scheduled-task name="...">
         title = mask_secrets(first).splitlines()[0].strip('<> ')[:120]
-    return {'session': session or path.stem, 'title': title, 'auto': auto, 'rows': out}
+    return {'session': session or path.stem, 'title': title, 'auto': auto, 'rows': out, 'unread_lines': skipped[0]}
 
 
 def parse_text(path, source):
@@ -569,7 +593,7 @@ def _why(e):
     return ' '.join(mask_secrets(_plain(text)).split())[:120]
 
 
-def _walk(root, cutoff, errors, source=''):
+def _walk(root, cutoff, errors, source='', skipped=None):
     """Yield (path, mtime, size) of session-like files under root modified since cutoff. Unreadable folders go to
     errors, a dict of path -> reason. Other files are skipped by name, before the slower stat call. For notes and raw evidence the age does not
     count, and hidden files and folders (.git, .obsidian) are skipped."""
@@ -583,9 +607,13 @@ def _walk(root, cutoff, errors, source=''):
         if timeless:
             subdirs[:] = [d for d in subdirs if not d.startswith('.')]
         for name in names:
-            if not name.lower().endswith(exts) or (timeless and name.startswith('.')):
+            if timeless and name.startswith('.'):
                 continue
             path = os.path.join(folder, name)
+            if not name.lower().endswith(exts):
+                if source == 'raw' and skipped is not None:
+                    skipped.add(path)
+                continue
             try:
                 st = os.stat(path)
             except FileNotFoundError:                         # deleted while we walk
@@ -605,6 +633,8 @@ def _wanted(source, path):
     if source == 'antigravity' or (p.parent.name == 'logs' and p.parent.parent.name == '.system_generated'):
         if p.name.lower() != 'transcript.jsonl':
             return False
+    if source == 'cursor':      # other .json files under ~/.cursor/projects are tool settings, not chats
+        return low.endswith('.jsonl')
     if source in TIMELESS:
         return low.endswith(NOTE_FILES if source == 'note' else RAW_FILES)
     return low.endswith('.jsonl') or (low.endswith('.json') and (source != 'extra' or 'chat' in low))
@@ -643,12 +673,14 @@ def _ingest(con, quiet, budget):
         _put(con, 'incomplete', '{}')
         con.commit()
     found, errors, raw_json = {}, {}, 0
+    raw_skipped = set()
     for source, root in roots():
-        for path, mtime, size in _walk(root, cutoff, errors, source):
+        for path, mtime, size in _walk(root, cutoff, errors, source, raw_skipped):
             if _wanted(source, path):
                 found.setdefault(path, (source, mtime, size))
             elif source == 'raw' and path not in found:      # HOTMEM_ROOTS may read the same folder
                 raw_json += 1
+                raw_skipped.add(path)
     known = {p: (m, s, v) for p, m, s, v in con.execute('SELECT path, mtime, size, ver FROM files')}
     ageless = dict(con.execute("SELECT path, source FROM files WHERE source IN ('note', 'raw')"))
     # A folder that is offline or unreadable now is not proof that its sessions were deleted: keep them until they age out.
@@ -687,8 +719,8 @@ def _ingest(con, quiet, budget):
                 cur = con.execute('INSERT INTO rows(path, source, session, role, ts, title) VALUES(?,?,?,?,?,?)',
                                   (key, source, s['session'], role, ts, s['title']))
                 con.execute('INSERT INTO fts(rowid, text) VALUES(?,?)', (cur.lastrowid, text))
-            con.execute('INSERT OR REPLACE INTO files(path, mtime, size, source, ver, auto) VALUES(?,?,?,?,?,?)',
-                        (key, mtime, size, source, INDEX_VERSION, int(s['auto'])))
+            con.execute('INSERT OR REPLACE INTO files(path, mtime, size, source, ver, auto, unread_lines) VALUES(?,?,?,?,?,?,?)',
+                        (key, mtime, size, source, INDEX_VERSION, int(s['auto']), s.get('unread_lines', 0)))
         done += 1
         if done % BATCH_FILES == 0 or time.time() - last_commit >= BATCH_SECONDS:
             _put(con, 'incomplete', json.dumps({'done': done, 'total': len(todo)}))
@@ -723,8 +755,21 @@ def _ingest(con, quiet, budget):
         if unread:
             print('could not read %d files or folders, see: hotmem.py coverage' % len(unread))
             print('\n'.join(['  ' + line for line in unread[:5]] + ['  ...'] * (len(unread) > 5)))
+        partial = _partial_reads(con)
+        if partial:
+            print(partial)
         if raw_json:
             print(RAW_JSON % raw_json)
+        skipped_counts = {}
+        for path in raw_skipped.difference(found):
+            name = os.path.basename(path).lower()
+            ext = next((suffix for suffix in ('.jsonl.gz', '.jsonl.zst') if name.endswith(suffix)),
+                       os.path.splitext(name)[1])
+            label = repr(mask_secrets(_plain(ext))) if ext else '(no extension)'
+            skipped_counts[label] = skipped_counts.get(label, 0) + 1
+        if skipped_counts:
+            print('HOTMEM_RAW: skipped files by extension: ' + ', '.join(
+                '%s: %d' % item for item in sorted(skipped_counts.items())))
         for env, _, p in missing_roots():
             print('%s folder not found or not open to you: %s' % (env, p))
     return OK
@@ -741,6 +786,14 @@ def _drop(con, key):
 def _ago(seconds):
     return '%d min' % (seconds / 60) if seconds < 7200 else '%d h' % (seconds / 3600) if seconds < 172800 \
         else '%d days' % (seconds / 86400)
+
+
+def _partial_reads(con):
+    files = list(con.execute("SELECT path, unread_lines FROM files WHERE unread_lines > 0 ORDER BY path"))
+    if not files:
+        return ''
+    return '%d unreadable records in %d session files; first is %s (%d)' % (
+        sum(n for _, n in files), len(files), _plain(files[0][0]), files[0][1])
 
 
 def health(con):
@@ -774,6 +827,9 @@ def health(con):
     bad = json.loads(_get(con, 'read_errors') or '[]')
     if bad:
         notes.append('%d files or folders could not be read, the first is %s' % (len(bad), _plain(bad[0])))
+    partial = _partial_reads(con)
+    if partial:
+        notes.append(partial)
     raw_json = int(_get(con, 'raw_json') or 0)
     if raw_json:
         notes.append(RAW_JSON % raw_json)
@@ -991,8 +1047,21 @@ def _fmt(hits, last, state=None, recent=None):
         lines.append('recent, last message within %g days:' % recent)
         if not any(h['group'] == 'main' for h in hits):
             lines.append('  nothing')
+    shown, sizes = {}, {}
+    if recent is not None:
+        for h in hits:
+            g = h['group']
+            shown[g] = shown.get(g, 0) + 1
+            sizes[g] = h['group_size']
+
+    def omitted(g):
+        count = sizes.get(g, 0) - shown.get(g, 0)
+        if count > 0:
+            lines.append('  ... %d more matching %s' % (count, 'files' if g == 'raw' else 'sessions'))
+
     for h in hits:
         if h['group'] != group:
+            omitted(group)
             group = h['group']
             lines.append(GROUP_TITLES[group])
         tags = [h['source']] + (['auto'] if h['auto'] else []) + [(h['ts'] or '')[:16]]
@@ -1002,6 +1071,7 @@ def _fmt(hits, last, state=None, recent=None):
             tags.append('%s %s ago' % ('file date' if h['file_date'] else 'last message', _ago(h['last_days'] * 86400)))
         title = h['title'][:80] + (' (+%d similar runs)' % h['similar'] if h['similar'] else '')
         lines.append('- [%s] %s | %s | %s' % (' · '.join(tags), title, h['snippet'].replace('\n', ' '), h['path']))
+    omitted(group)
     return '\n'.join(lines)
 
 
@@ -1040,12 +1110,12 @@ def search_cli(args):
         print('usage: hotmem.py search [--all] [--recent DAYS [--deep]] WORDS')
         return USAGE
     q = ' '.join(args)
-    if not DB.exists():
-        print('no index at %s, so this is not an answer. Run: python3 hotmem.py ingest' % DB)
-        return NO_INDEX
     if not _terms(q):
         print('nothing found: the query has no searchable words (3+ letters, or an upper-case pair like CI)')
         return USAGE
+    if not DB.exists():
+        print('no index at %s, so this is not an answer. Run: python3 hotmem.py ingest' % DB)
+        return NO_INDEX
     hits, last = search(q, everything=everything, recent=recent)
     state = _state()
     if hits:
@@ -1074,6 +1144,7 @@ def coverage_rows(con, last):
     cutoff = time.time() - DAYS * 86400
     known = {p: (m, s) for p, m, s in con.execute('SELECT path, mtime, size FROM files')}
     with_text = {p for (p,) in con.execute('SELECT DISTINCT path FROM rows')}
+    partial = {p for (p,) in con.execute('SELECT path FROM files WHERE unread_lines > 0')}
     out, seen = [], set()
     scan = roots()
     present = {n for n, _ in scan}
@@ -1094,6 +1165,7 @@ def coverage_rows(con, last):
                 if known.get(path) == (mtime, size):
                     r['indexed'] += 1
                     texts += path in with_text
+                    r['unread'] += path in partial
                 else:
                     r['pending' if mtime > last else 'missing'] += 1
         r['unread'] += len(errors)

@@ -10,8 +10,11 @@
 - `ingest` names the first five files or folders it could not read, each with a short reason; `search` and `stats` name the first one.
 - JSON files skipped in a `HOTMEM_RAW` folder are remembered: an empty answer then returns 4 and says to convert them to text.
 - `HOTMEM_ROOTS` accepts `*` in a path.
+- Antigravity (`~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`) and Cursor (`~/.cursor/projects`) sessions are indexed by default.
 
 ### Changed
+
+- Recent-first search reports matching results omitted beyond the limit of each printed part; plain search output is unchanged.
 
 - The message about a missing `HOTMEM_ROOTS` folder now ends in "not found or not open to you".
 - `--recent` and `--deep` are options of `search` and no longer search words.
